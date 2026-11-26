@@ -8,20 +8,22 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 
 /**
- * Tree data operations, ported from rabbit-sql-doc-zh's TypeScript Tree.
- * Node IDs must be non-null and unique; parent relationships must be acyclic. Returned nodes and
- * root/sibling lists belong to this mutable tree. This class is not thread-safe.
+ * Tree data operations.
+ * Node IDs must be non-null and unique; parent relationships must be acyclic.
+ * Root and sibling lists are read-only views of the mutable tree. This class is not thread-safe.
  *
- * @param <T> concrete node type, retaining its own payload
+ * @param <T>  concrete node type, retaining its own payload
  * @param <ID> node identifier type
  */
-public class Tree<T extends TreeNode<T, ID>, ID> {
+public class Tree<T extends Node<T, ID>, ID> {
     private Map<ID, T> indexes = new LinkedHashMap<>();
     private List<T> treeNodes = new ArrayList<>();
     private final Function<T, T> nodeCopier;
     protected final List<T> data;
 
-    /** Positions within a sibling list, which includes the current node. */
+    /**
+     * Positions within a sibling list, which includes the current node.
+     */
     public enum SiblingPosition {
         NEXT, PREVIOUS, FIRST, LAST
     }
@@ -40,7 +42,7 @@ public class Tree<T extends TreeNode<T, ID>, ID> {
      * Builds a tree with an explicit copier, for example a copy constructor.
      * The copier must return a new node and is also used by {@link #toFlat()}.
      *
-     * @param data flat nodes
+     * @param data       flat nodes
      * @param nodeCopier function that copies a node's fields
      */
     public Tree(List<T> data, Function<T, T> nodeCopier) {
@@ -49,30 +51,29 @@ public class Tree<T extends TreeNode<T, ID>, ID> {
         buildTree();
     }
 
-    /** Rebuilds the tree from shallow copies of the original flat data. */
+    /**
+     * Rebuilds the tree from shallow copies of the original flat data.
+     */
     protected void buildTree() {
         Map<ID, T> idMap = new LinkedHashMap<>();
         List<T> roots = new ArrayList<>();
         for (T source : data) {
             requireId(source);
             T node = copyNode(source);
-            ID id = requireId(node);
+            ID id = node.getId();
             if (idMap.containsKey(id)) {
                 throw new IllegalArgumentException("Duplicate node ID: " + id);
             }
-            node.setChildren(new ArrayList<>());
-            node.setParent(null);
             idMap.put(id, node);
         }
         validateParentCycles(idMap);
         for (T node : idMap.values()) {
-            if (node.getPid() == null) {
+            ID pid = node.getPid();
+            T parent = idMap.get(pid);
+            node.link(pid, parent);
+            if (pid == null) {
                 roots.add(node);
-                continue;
-            }
-            T parent = idMap.get(node.getPid());
-            if (parent != null) {
-                node.setParent(parent);
+            } else if (parent != null) {
                 parent.getChildren().add(node);
             }
         }
@@ -80,23 +81,31 @@ public class Tree<T extends TreeNode<T, ID>, ID> {
         treeNodes = roots;
     }
 
-    /** @return the live root list */
+    /**
+     * @return a read-only view of the root list
+     */
     public List<T> getRoots() {
-        return treeNodes;
+        return Collections.unmodifiableList(treeNodes);
     }
 
-    /** @return whether there are no roots, even if orphan nodes are indexed */
+    /**
+     * @return whether there are no roots, even if orphan nodes are indexed
+     */
     public boolean isEmpty() {
         return treeNodes.isEmpty();
     }
 
-    /** @return number of roots */
+    /**
+     * @return number of roots
+     */
     public int getRootCount() {
         return treeNodes.size();
     }
 
-    /** @return number of indexed IDs, including orphans */
-    public int getSize() {
+    /**
+     * @return number of indexed IDs, including orphans
+     */
+    public int size() {
         return indexes.size();
     }
 
@@ -147,13 +156,13 @@ public class Tree<T extends TreeNode<T, ID>, ID> {
     }
 
     /**
-     * Adds the supplied node and its subtree after validating the entire addition.
-     * The supplied children define the subtree; existing pid/parent values are replaced.
+     * Adds a node or copies a previously linked subtree after validating the entire addition.
+     * A fresh node is attached directly; a linked node and its descendants are copied
+     * using this tree's copier before being attached.
      *
-     * @param pid parent ID; null adds a root
-     * @param node node or subtree to add, mutated in place after validation
-     * @throws IllegalArgumentException if the parent is absent, an ID is null or duplicated,
-     *                                  or the subtree contains a cycle
+     * @param pid  parent ID; null adds a root
+     * @param node the node or root of the subtree to add
+     * @throws IllegalArgumentException if the parent is absent, or a node ID is null or duplicated
      */
     public void addNode(ID pid, T node) {
         T parent = pid == null ? null : getNode(pid);
@@ -162,32 +171,22 @@ public class Tree<T extends TreeNode<T, ID>, ID> {
         }
         requireId(node);
         Map<ID, T> additions = new LinkedHashMap<>();
-        Map<T, T> parents = new IdentityHashMap<>();
-        Deque<T> pending = new ArrayDeque<>();
-        parents.put(node, parent);
-        pending.addFirst(node);
-        while (!pending.isEmpty()) {
-            T current = pending.removeFirst();
-            ID id = requireId(current);
-            if (indexes.containsKey(id) || additions.containsKey(id)) {
-                throw new IllegalArgumentException("Duplicate node ID or cycle in subtree: " + id);
+        Map<ID, ID> parentIds = new HashMap<>();
+        for (T current : traverse(Collections.singletonList(node))) {
+            ID id = current.getId();
+            if (indexes.containsKey(id) || additions.putIfAbsent(id, current) != null) {
+                throw new IllegalArgumentException("Duplicate node ID: " + id);
             }
-            additions.put(id, current);
-            List<T> children = current.getChildren();
-            if (children != null) {
-                for (ListIterator<T> it = children.listIterator(children.size()); it.hasPrevious();) {
-                    T child = it.previous();
-                    requireId(child);
-                    parents.put(child, current);
-                    pending.addFirst(child);
-                }
-            }
+            parentIds.put(id, current == node ? pid : current.getPid());
         }
-        additions.values().forEach(current -> current.setChildren(new ArrayList<>()));
+
+        if (node.isLinked()) {
+            additions.replaceAll((id, current) -> copyNode(current));
+        }
         additions.forEach((id, current) -> {
-            T owner = parents.get(current);
-            current.setPid(owner == null ? null : owner.getId());
-            current.setParent(owner);
+            ID parentId = parentIds.get(id);
+            T owner = additions.getOrDefault(parentId, parent);
+            current.link(parentId, owner);
             (owner == null ? treeNodes : owner.getChildren()).add(current);
             indexes.put(id, current);
         });
@@ -197,7 +196,7 @@ public class Tree<T extends TreeNode<T, ID>, ID> {
      * Moves a node and its subtree, appending it to the new parent's children or roots.
      * Moving to the current parent leaves sibling order unchanged.
      *
-     * @param id node ID
+     * @param id  node ID
      * @param pid new parent ID; null moves to the roots
      * @throws IllegalArgumentException if either node is absent or the move creates a cycle
      */
@@ -210,9 +209,8 @@ public class Tree<T extends TreeNode<T, ID>, ID> {
         if (pid != null && parent == null) {
             throw new IllegalArgumentException("Parent node not found: " + pid);
         }
-        Set<ID> visited = new HashSet<>();
         for (T current = parent; current != null; current = current.getParent()) {
-            if (current == node || !visited.add(current.getId())) {
+            if (current == node) {
                 throw new IllegalArgumentException("Move would create a cycle: " + id + " -> " + pid);
             }
         }
@@ -220,8 +218,7 @@ public class Tree<T extends TreeNode<T, ID>, ID> {
             return;
         }
         detachNode(node);
-        node.setPid(pid);
-        node.setParent(parent);
+        node.link(pid, parent);
         (parent == null ? treeNodes : parent.getChildren()).add(node);
     }
 
@@ -229,7 +226,7 @@ public class Tree<T extends TreeNode<T, ID>, ID> {
      * Updates business fields. ID, parent ID and structural references are protected;
      * use {@link #moveNode(Object, Object)} to change the parent.
      *
-     * @param id indexed node ID; absent nodes are ignored
+     * @param id      indexed node ID; absent nodes are ignored
      * @param updates field names and values
      * @throws IllegalArgumentException if a field is unknown, incompatible or structural
      */
@@ -239,25 +236,15 @@ public class Tree<T extends TreeNode<T, ID>, ID> {
             return;
         }
         for (String name : updates.keySet()) {
-            if ("id".equals(name) || "pid".equals(name) || "children".equals(name) || "parent".equals(name)) {
+            if ("id".equals(name) || "pid".equals(name) || "children".equals(name) || "parent".equals(name) || "linked".equals(name)) {
                 throw new IllegalArgumentException("Cannot update tree field: " + name);
             }
         }
-        ID originalId = node.getId();
-        ID originalPid = node.getPid();
-        T originalParent = node.getParent();
-        List<T> originalChildren = node.getChildren();
         updates.forEach((name, value) -> {
             Field field = getField(node.getClass(), name);
             try {
                 field.setAccessible(true);
-                Object previous = field.get(node);
                 field.set(node, value);
-                if (!Objects.equals(originalId, node.getId()) || !Objects.equals(originalPid, node.getPid())
-                        || originalParent != node.getParent() || originalChildren != node.getChildren()) {
-                    field.set(node, previous);
-                    throw new IllegalArgumentException("Cannot update tree structure through field: " + name);
-                }
             } catch (IllegalAccessException e) {
                 throw new IllegalArgumentException("Cannot update node field: " + name, e);
             }
@@ -281,16 +268,13 @@ public class Tree<T extends TreeNode<T, ID>, ID> {
     }
 
     /**
-     * @return shallow copies in root-first depth-first order, excluding orphans,
-     * with parent and children set to null (Java's absent optional properties)
+     * @return detached shallow copies in root-first depth-first order, excluding orphans,
+     * with their parent IDs preserved
      */
     public List<T> toFlat() {
         List<T> result = new ArrayList<>();
         for (T node : traverse(treeNodes)) {
-            T copy = copyNode(node);
-            copy.setChildren(null);
-            copy.setParent(null);
-            result.add(copy);
+            result.add(copyNode(node));
         }
         return result;
     }
@@ -347,7 +331,7 @@ public class Tree<T extends TreeNode<T, ID>, ID> {
     /**
      * @param id node ID
      * @return live nodes from the root (or highest known orphan ancestor) to the node,
-     *         including itself; an empty list if absent
+     * including itself; an empty list if absent
      */
     public List<T> getPath(ID id) {
         T node = getNode(id);
@@ -371,19 +355,19 @@ public class Tree<T extends TreeNode<T, ID>, ID> {
 
     /**
      * @param id node ID
-     * @return the live sibling list, including the node; roots for parentless
-     * nodes, or a new empty list if the node is absent
+     * @return a read-only sibling list, including the node itself; roots for parentless
+     * nodes, or an empty list if the node is absent
      */
     public List<T> getSiblings(ID id) {
         T node = getNode(id);
         if (node == null) {
-            return new ArrayList<>();
+            return Collections.emptyList();
         }
-        return node.getParent() == null ? treeNodes : node.getParent().getChildren();
+        return node.getParent() == null ? getRoots() : node.getParent().viewChildren();
     }
 
     /**
-     * @param id node ID
+     * @param id       node ID
      * @param position position within the sibling list
      * @return sibling at the position, or null if absent/out of bounds
      */
@@ -401,11 +385,20 @@ public class Tree<T extends TreeNode<T, ID>, ID> {
             }
         }
         switch (position) {
-            case NEXT: index++; break;
-            case PREVIOUS: index--; break;
-            case FIRST: index = 0; break;
-            case LAST: index = siblings.size() - 1; break;
-            default: break;
+            case NEXT:
+                index++;
+                break;
+            case PREVIOUS:
+                index--;
+                break;
+            case FIRST:
+                index = 0;
+                break;
+            case LAST:
+                index = siblings.size() - 1;
+                break;
+            default:
+                break;
         }
         return index < 0 || index >= siblings.size() ? null : siblings.get(index);
     }
@@ -448,7 +441,7 @@ public class Tree<T extends TreeNode<T, ID>, ID> {
             T node = pending.removeFirst();
             result.add(node);
             List<T> children = node.getChildren();
-            for (ListIterator<T> it = children.listIterator(children.size()); it.hasPrevious();) {
+            for (ListIterator<T> it = children.listIterator(children.size()); it.hasPrevious(); ) {
                 pending.addFirst(it.previous());
             }
         }
@@ -457,19 +450,23 @@ public class Tree<T extends TreeNode<T, ID>, ID> {
 
     private T copyNode(T source) {
         T copy = Objects.requireNonNull(nodeCopier.apply(source), "Node copier returned null");
-        if (copy == source) {
+        if (copy == source || copy.isLinked()) {
             throw new IllegalArgumentException("Node copier must return a new node");
+        }
+        if (!Objects.equals(source.getId(), copy.getId())) {
+            throw new IllegalArgumentException("Node copier must preserve the node ID");
         }
         return copy;
     }
 
     @SuppressWarnings("unchecked")
-    private static <T> T shallowCopy(T source) {
+    private static <T extends Node<T, ID>, ID> T shallowCopy(T source) {
         try {
             Constructor<?> constructor = source.getClass().getDeclaredConstructor();
             constructor.setAccessible(true);
             T copy = (T) constructor.newInstance();
-            for (Class<?> type = source.getClass(); type != Object.class; type = type.getSuperclass()) {
+            copy.copyDataFrom(source);
+            for (Class<?> type = source.getClass(); type != Node.class; type = type.getSuperclass()) {
                 for (Field field : type.getDeclaredFields()) {
                     if (!Modifier.isStatic(field.getModifiers()) && !field.isSynthetic()) {
                         field.setAccessible(true);
